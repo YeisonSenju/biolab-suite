@@ -3,10 +3,12 @@ import pytest
 
 from core.cinetica import (
     ParametrosMonod,
+    ajustar_michaelis_menten,
     estado_estacionario_quimiostato,
     simular_lote,
     simular_lote_alimentado,
     simular_quimiostato,
+    velocidad_enzimatica,
 )
 
 P = ParametrosMonod(mu_max=0.5, Ks=0.2, Yxs=0.45)
@@ -59,3 +61,79 @@ def test_lote_alimentado_conserva_masa():
 def test_lote_alimentado_acepta_funcion_de_alimentacion():
     r = simular_lote_alimentado(P, 0.5, 5.0, 1.0, lambda t: 0.01 * np.exp(0.1 * t), 100.0, 20)
     assert r["V"][-1] > 1.0
+
+
+# ---------- Enzimas ----------
+def test_mm_mitad_de_vmax_en_km():
+    assert velocidad_enzimatica(2.0, Vmax=10, Km=2.0) == pytest.approx(5.0)
+
+
+def test_inhibicion_competitiva_aumenta_km_aparente():
+    Km, I, Ki = 2.0, 3.0, 1.5
+    Km_ap = Km * (1 + I / Ki)
+    v = velocidad_enzimatica(Km_ap, Vmax=10, Km=Km, I=I, Ki=Ki, tipo="competitiva")
+    assert v == pytest.approx(5.0)
+
+
+def test_inhibicion_no_competitiva_reduce_vmax_aparente():
+    I, Ki = 3.0, 1.5
+    v = velocidad_enzimatica(1e9, Vmax=10, Km=2.0, I=I, Ki=Ki, tipo="no_competitiva")
+    assert v == pytest.approx(10 / (1 + I / Ki), rel=1e-6)
+
+
+def test_inhibicion_acompetitiva_reduce_vmax_y_km_aparentes():
+    Km, I, Ki = 2.0, 3.0, 1.5
+    f = 1 + I / Ki
+    v_inf = velocidad_enzimatica(1e9, Vmax=10, Km=Km, I=I, Ki=Ki, tipo="acompetitiva")
+    assert v_inf == pytest.approx(10 / f, rel=1e-6)
+    v_mitad = velocidad_enzimatica(Km / f, Vmax=10, Km=Km, I=I, Ki=Ki, tipo="acompetitiva")
+    assert v_mitad == pytest.approx(5 / f, rel=1e-6)
+
+
+def test_inhibicion_por_sustrato_tiene_un_maximo():
+    Km, Ksi = 2.0, 50.0
+    S_opt = np.sqrt(Km * Ksi)                      # máximo de Vmax S / (Km + S + S²/Ksi)
+    v = lambda S: velocidad_enzimatica(S, Vmax=10, Km=Km, Ki=Ksi, tipo="sustrato")
+    assert v(S_opt) > v(0.1 * S_opt)
+    assert v(S_opt) > v(10 * S_opt)
+    assert v(1e6) < 0.01
+
+
+def test_ajuste_mm_recupera_parametros():
+    rng = np.random.default_rng(1)
+    S = np.array([0.2, 0.5, 1, 2, 4, 8, 16, 32])
+    v = velocidad_enzimatica(S, 10.0, 3.0) * (1 + rng.normal(0, 0.03, S.size))
+    aj = ajustar_michaelis_menten(S, v, ponderar=True)
+    for nom, real in (("Vmax", 10.0), ("Km", 3.0)):
+        lo, hi = aj["ic95"][nom]
+        assert lo <= real <= hi
+    assert aj["r2"] > 0.98
+
+
+def test_ic95_del_ajuste_mm_tiene_cobertura_cercana_al_95_por_ciento():
+    """Con error proporcional y ponderar=True, el IC95 debe cubrir el valor real ~95 % de las veces."""
+    S = np.array([0.2, 0.5, 1, 2, 4, 8, 16, 32])
+    real = {"Vmax": 10.0, "Km": 3.0}
+    aciertos = {"Vmax": 0, "Km": 0}
+    n = 300
+    for semilla in range(n):
+        rng = np.random.default_rng(semilla)
+        v = velocidad_enzimatica(S, 10.0, 3.0) * (1 + rng.normal(0, 0.03, S.size))
+        ic = ajustar_michaelis_menten(S, v, ponderar=True)["ic95"]
+        for nom in aciertos:
+            aciertos[nom] += ic[nom][0] <= real[nom] <= ic[nom][1]
+    for nom, k in aciertos.items():
+        assert 0.90 <= k / n <= 0.99, (nom, k / n)
+
+
+def test_ajuste_mm_exige_al_menos_tres_puntos():
+    with pytest.raises(ValueError):
+        ajustar_michaelis_menten([1.0, 2.0], [1.0, 2.0])
+
+
+def test_ajuste_mm_ponderado_rechaza_velocidades_no_positivas():
+    with pytest.raises(ValueError):
+        ajustar_michaelis_menten([1.0, 2.0, 3.0], [1.0, 0.0, 2.0], ponderar=True)
+
+
+

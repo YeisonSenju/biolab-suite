@@ -8,7 +8,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy import stats
 from scipy.integrate import solve_ivp
+from scipy.optimize import curve_fit
 
 @dataclass(frozen=True)
 class ParametrosMonod:
@@ -78,3 +80,53 @@ def simular_lote_alimentado(p: ParametrosMonod, X0, S0, V0, F, S_alim, t_final, 
 
     sol = _integrar(f, [X0, S0, V0], t_final, n_puntos, None)
     return {"t": sol.t, "X": sol.y[0], "S": sol.y[1], "V": sol.y[2]}
+
+
+def velocidad_enzimatica(S, Vmax, Km, I=0.0, Ki=np.inf, tipo="ninguna"):
+    """Michaelis-Menten con inhibición.
+
+    tipo: ninguna | competitiva | no_competitiva | acompetitiva | sustrato
+    (en 'sustrato', Ki hace de Ksi: inhibición por exceso de sustrato).
+    """
+    S = np.asarray(S, dtype=float)
+    if tipo == "ninguna":
+        return Vmax * S / (Km + S)
+    if tipo == "competitiva":
+        return Vmax * S / (Km * (1 + I / Ki) + S)
+    if tipo == "no_competitiva":
+        return Vmax * S / ((Km + S) * (1 + I / Ki))
+    if tipo == "acompetitiva":
+        return Vmax * S / (Km + S * (1 + I / Ki))
+    if tipo == "sustrato":
+        return Vmax * S / (Km + S + S**2 / Ki)
+    raise ValueError(f"Tipo de inhibición desconocido: {tipo}")
+
+
+def ajustar_michaelis_menten(S, v, ponderar=False):
+    """Regresión no lineal v = Vmax S / (Km + S) con IC 95 % y R².
+
+    ponderar=True da peso 1/v a cada punto (error proporcional a v), que es lo
+    habitual en datos de laboratorio. Sin ponderar se asume error constante.
+    """
+    S, v = np.asarray(S, float), np.asarray(v, float)
+    if S.size < 3:
+        raise ValueError("Se necesitan al menos 3 puntos.")
+    if ponderar and (v <= 0).any():
+        raise ValueError("Con ponderar=True todas las velocidades deben ser > 0.")
+    modelo = lambda s, Vmax, Km: Vmax * s / (Km + s)
+    pesos = {"sigma": v, "absolute_sigma": False} if ponderar else {}
+    popt, pcov = curve_fit(modelo, S, v, p0=[1.2 * v.max(), np.median(S)],
+                           bounds=(0, np.inf), **pesos)
+    se = np.sqrt(np.diag(pcov))
+    t = stats.t.ppf(0.975, S.size - 2)
+    ss_res = np.sum((v - modelo(S, *popt)) ** 2)
+    ss_tot = np.sum((v - v.mean()) ** 2)
+    return {
+        "Vmax": popt[0], "Km": popt[1],
+        "ic95": {"Vmax": (popt[0] - t * se[0], popt[0] + t * se[0]),
+                 "Km": (popt[1] - t * se[1], popt[1] + t * se[1])},
+        "r2": 1 - ss_res / ss_tot,
+    }
+
+
+
