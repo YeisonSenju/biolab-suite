@@ -4,6 +4,7 @@ import pytest
 from core.cinetica import (
     ParametrosMonod,
     ajustar_michaelis_menten,
+    ajustar_monod_lote,
     estado_estacionario_quimiostato,
     simular_lote,
     simular_lote_alimentado,
@@ -134,6 +135,39 @@ def test_ajuste_mm_exige_al_menos_tres_puntos():
 def test_ajuste_mm_ponderado_rechaza_velocidades_no_positivas():
     with pytest.raises(ValueError):
         ajustar_michaelis_menten([1.0, 2.0, 3.0], [1.0, 0.0, 2.0], ponderar=True)
+
+
+# ---------- Ajuste de Monod ----------
+def _datos_sinteticos(seed, n=25, ruido=0.02, t_final=20):
+    rng = np.random.default_rng(seed)
+    t = np.linspace(0, t_final, n)
+    r = simular_lote(P, X0=0.1, S0=10.0, t_final=t_final, t_eval=t)
+    X = r["X"] * (1 + rng.normal(0, ruido, n))
+    S = np.clip(r["S"] * (1 + rng.normal(0, ruido, n)), 0, None)
+    return t, X, S
+
+
+def test_ajuste_monod_recupera_parametros_con_X_y_S():
+    t, X, S = _datos_sinteticos(seed=42)
+    aj = ajustar_monod_lote(t, X, S, X0=0.1, S0=10.0)
+    p = aj["parametros"]
+    assert p["mu_max"] == pytest.approx(P.mu_max, rel=0.10)
+    assert p["Yxs"] == pytest.approx(P.Yxs, rel=0.10)
+
+
+def test_ajuste_monod_con_pocos_puntos_da_intervalos_amplios():
+    t, X, S = _datos_sinteticos(seed=3, n=6)
+    aj = ajustar_monod_lote(t, X, None, X0=0.1, S0=10.0)
+    lo, hi = aj["ic95"]["Ks"]
+    assert (hi / lo) > 3          # Ks queda mal determinado: el IC lo debe reflejar
+
+
+def test_ajuste_monod_senala_ks_como_mal_determinado():
+    t, X, S = _datos_sinteticos(seed=42)
+    aj = ajustar_monod_lote(t, X, S, X0=0.1, S0=10.0)
+    assert "Ks" in aj["mal_determinados"]
+    assert "mu_max" not in aj["mal_determinados"]
+    assert not aj["identificable"]
 
 
 

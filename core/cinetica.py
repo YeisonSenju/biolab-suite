@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy import stats
 from scipy.integrate import solve_ivp
-from scipy.optimize import curve_fit
+from scipy.optimize import curve_fit, least_squares
 
 @dataclass(frozen=True)
 class ParametrosMonod:
@@ -129,4 +129,51 @@ def ajustar_michaelis_menten(S, v, ponderar=False):
     }
 
 
+def ajustar_monod_lote(t, X, S, X0, S0, p0=(0.3, 0.5, 0.4)):
+    """Estima (mu_max, Ks, Yxs) ajustando una simulación por lote a X(t) y, si hay, S(t).
 
+    Trabaja en escala logarítmica (parámetros siempre > 0) y devuelve intervalos
+    de confianza. Un parámetro queda en `mal_determinados` si el extremo superior
+    de su IC95 supera 3 veces el inferior; `identificable` es True si no hay ninguno.
+    """
+    t = np.asarray(t, float)
+    t = t - t[0]
+    X = np.asarray(X, float)
+    S = None if S is None else np.asarray(S, float)
+
+    def residuos(theta):
+        r = simular_lote(ParametrosMonod(*np.exp(theta)), X0, S0, t[-1], t_eval=t)
+        res = (r["X"] - X) / X.max()
+        if S is not None:
+            res = np.concatenate([res, (r["S"] - S) / max(S.max(), 1e-12)])
+        return res
+
+    lim_inf = np.log([1e-3, 1e-4, 1e-2])
+    lim_sup = np.log([10.0, 100.0, 2.0])
+    sol = least_squares(residuos, np.log(p0), bounds=(lim_inf, lim_sup))
+
+    n, k = sol.jac.shape
+    gl = max(n - k, 1)
+    s2 = 2 * sol.cost / gl
+    cov = s2 * np.linalg.pinv(sol.jac.T @ sol.jac)
+    se = np.sqrt(np.diag(cov))
+    tcrit = stats.t.ppf(0.975, gl)
+
+    nombres = ("mu_max", "Ks", "Yxs")
+    cota = lambda z: float(np.exp(np.clip(z, -50, 50)))   # evita overflow si el IC es enorme
+    ic95 = {nom: (cota(th - tcrit * s), cota(th + tcrit * s))
+            for nom, th, s in zip(nombres, sol.x, se)}
+    with np.errstate(divide="ignore", invalid="ignore"):
+        corr = cov / np.outer(se, se)
+    corr_max = float(np.nanmax(np.abs(corr[~np.eye(k, dtype=bool)])))
+    cond = float(np.linalg.cond(sol.jac))
+    mal_determinados = [nom for nom, (lo, hi) in ic95.items() if hi / lo > 3]
+    return {
+        "parametros": dict(zip(nombres, np.exp(sol.x))),
+        "ic95": ic95,
+        "corr": corr,
+        "corr_max": corr_max,
+        "cond": cond,
+        "mal_determinados": mal_determinados,
+        "identificable": not mal_determinados,
+    }
